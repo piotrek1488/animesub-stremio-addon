@@ -323,6 +323,28 @@ def _parse_search_results(html: str) -> list[dict]:
     return subtitles
 
 
+def _parse_range(*titles):
+    for t in titles:
+        m = re.search(r"(?:ep|episode)\s*(\d+)\s*[-~]\s*(\d+)", t or "", re.I)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    return None
+
+
+def _pick_from_pack(names, episode):
+    ep = str(episode)
+    patterns = [
+        rf"(?:ep|episode|odc|e)[ ._-]*0*{ep}(?!\d)",
+        rf"(?:^|[ _\[(.-])0*{ep}(?:v\d)?(?=$|[ _\])(.-])",
+    ]
+    for p in patterns:
+        for n in names:
+            stem = n.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+            if re.search(p, stem, re.I):
+                return n
+    return None
+
+
 def _parse_episode_info(title_org: str, title_eng: str, title_alt: str) -> dict:
     """Wyciąga numer sezonu i odcinka z tytułów."""
     season = None
@@ -344,7 +366,8 @@ def _parse_episode_info(title_org: str, title_eng: str, title_alt: str) -> dict:
             if m:
                 season = int(m.group(1))
 
-    return {"season": season, "episode": episode}
+    return {"season": season, "episode": episode,
+            "range": _parse_range(title_org, title_eng, title_alt)}
 
 
 # ══════════════════════════════════════════════════════════════
@@ -467,7 +490,11 @@ def match_subtitles(
 
         # Filtr odcinka — dla konkretnego odcinka wymagamy dokładnego dopasowania
         if target_episode is not None:
-            if s["episode"] != target_episode:
+            r = s.get("range")
+            if r:
+                if not r[0] <= target_episode <= r[1]:
+                    continue
+            elif s["episode"] != target_episode:
                 continue
 
         # Filtr sezonu
@@ -869,8 +896,9 @@ def convert_tmplayer_to_srt(content: str) -> str:
 #  2. POSTnąć na sciagnij.php z tymi ciasteczkami i świeżym hashem
 # ══════════════════════════════════════════════════════════════
 
+@app.get("/subtitles/download.ass")
 @app.get("/subtitles/download")
-async def download_subtitle(id: str, hash: str, query: str = "test", type: str = "org", sort: str = "pobrn", page: int = 0):
+async def download_subtitle(id: str, hash: str, query: str = "test", type: str = "org", sort: str = "pobrn", page: int = 0, ep: int = 0, fmt: str = "srt"):
     """Proxy do pobierania napisów z animesub.info."""
     log.info(f"[Download] id={id}, query={query}")
 
@@ -981,12 +1009,14 @@ async def download_subtitle(id: str, hash: str, query: str = "test", type: str =
                             return PlainTextResponse("No supported subtitle in ZIP", status_code=502)
 
                         priority = {".srt": 0, ".ass": 1, ".ssa": 1, ".sub": 2, ".txt": 3}
-                        sub_name = min(
-                            subtitle_files,
-                            key=lambda name: priority.get(
-                                "." + name.rsplit(".", 1)[-1].lower(), 99
-                            ),
-                        )
+                        subtitle_files.sort(key=lambda name: (priority.get(
+                            "." + name.rsplit(".", 1)[-1].lower(), 99), name))
+                        sub_name = subtitle_files[0]
+                        if ep and len(subtitle_files) > 1:
+                            picked = _pick_from_pack(subtitle_files, ep)
+                            if picked is None and len(subtitle_files) > 3:
+                                return PlainTextResponse("Episode not found in ZIP", status_code=404)
+                            sub_name = picked or sub_name
                         content = zf.read(sub_name)
                         subtitle_ext = "." + sub_name.rsplit(".", 1)[-1].lower()
                         log.info(f"[Download] Rozpakowano: {sub_name}")
@@ -1008,6 +1038,16 @@ async def download_subtitle(id: str, hash: str, query: str = "test", type: str =
 
             subtitle_format = _detect_subtitle_format(text, subtitle_ext)
             log.info(f"[Download] Wykryty format: {subtitle_format}; ext={subtitle_ext}")
+
+            if fmt == "ass" and subtitle_format == "ass":
+                return Response(
+                    content=text.encode("utf-8"),
+                    media_type="text/x-ssa; charset=utf-8",
+                    headers={
+                        "Access-Control-Allow-Origin": "*",
+                        "Content-Disposition": 'inline; filename="subtitle.ass"',
+                    },
+                )
 
             try:
                 if subtitle_format == "ass":
@@ -1091,7 +1131,7 @@ async def subtitles_handler(content_type: str, content_id: str):
                     all_subs.append({**sub, "sq": strat["query"], "st": strat["type"]})
 
             exact = any(
-                s["episode"] == meta["episode"]
+                (s["episode"] == meta["episode"] or s.get("range"))
                 and (meta["season"] in (None, 1) or s["season"] == meta["season"])
                 for s in matched
             )
@@ -1117,6 +1157,7 @@ async def subtitles_handler(content_type: str, content_id: str):
                 "query": sub["sq"], "type": sub["st"],
                 "sort": sub.get("sort", "pobrn"),
                 "page": sub.get("page", 0),
+                "ep": meta["episode"] or 0,
             })
 
             stremio_subs.append({
@@ -1125,6 +1166,14 @@ async def subtitles_handler(content_type: str, content_id: str):
                 "lang": "pol",
                 "SubtitleName": label,
             })
+
+            if re.search(r"ssa|\bass\b|sub ?station", sub["format_type"] or "", re.I):
+                stremio_subs.append({
+                    "id": f"animesub-{sub['id']}-ass",
+                    "url": f"{BASE_URL}/subtitles/download.ass?{params}&fmt=ass",
+                    "lang": "pol",
+                    "SubtitleName": f"[ASS] {label}",
+                })
 
         log.info(f"[Wynik] Zwracam {len(stremio_subs)} napisów")
         return JSONResponse(content={"subtitles": stremio_subs})
